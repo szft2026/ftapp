@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  schedule:
+    # 每天 UTC 03:00（北京时间 11:00）检查上游镜像是否有更新
+    - cron: '0 3 * * *'
 
 permissions:
   contents: read
@@ -20,8 +23,27 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Copy image to ghcr.io/szft2026/app:latest
+      - name: Pull upstream and compare
+        id: check
         run: |
+          set -e
           docker pull ghcr.io/misakano7545/workbuddy2api-panel:latest
+          SRC_ID=$(docker image inspect --format '{{.Id}}' ghcr.io/misakano7545/workbuddy2api-panel:latest)
+          DST_ID="none"
+          if docker pull ghcr.io/szft2026/app:latest >/dev/null 2>&1; then
+            DST_ID=$(docker image inspect --format '{{.Id}}' ghcr.io/szft2026/app:latest)
+          fi
+          echo "src=$SRC_ID"
+          echo "dst=$DST_ID"
+          if [ "$SRC_ID" = "$DST_ID" ]; then
+            echo "up_to_date=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "up_to_date=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Push if changed
+        if: steps.check.outputs.up_to_date == 'false'
+        run: |
           docker tag ghcr.io/misakano7545/workbuddy2api-panel:latest ghcr.io/szft2026/app:latest
           docker push ghcr.io/szft2026/app:latest
+          echo "已更新 ghcr.io/szft2026/app:latest"
