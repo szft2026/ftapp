@@ -1,0 +1,27 @@
+name: copy-image
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  copy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Copy image to ghcr.io/szft2026/app:latest
+        run: |
+          docker pull ghcr.io/misakano7545/workbuddy2api-panel:latest
+          docker tag ghcr.io/misakano7545/workbuddy2api-panel:latest ghcr.io/szft2026/app:latest
+          docker push ghcr.io/szft2026/app:latest
