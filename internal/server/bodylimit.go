@@ -35,10 +35,15 @@ const slowBodyWarn = 3 * time.Second
 type bodyReadError struct {
 	TooLarge bool
 	Limit    int64
+	Status   int    // 非 0 时 writeBodyError 用它做 HTTP 状态码（如 415）
+	Msg      string // 自定义错误文案（优先于默认文案）
 	Err      error
 }
 
 func (e *bodyReadError) Error() string {
+	if e.Msg != "" {
+		return e.Msg
+	}
 	if e.TooLarge {
 		return "request body exceeds " + strconv.FormatInt(e.Limit, 10) + " bytes (server.max_payload_bytes)"
 	}
@@ -67,6 +72,10 @@ func (h *Handler) readBody(w http.ResponseWriter, r *http.Request) ([]byte, *bod
 	if err != nil {
 		return nil, &bodyReadError{Err: err}
 	}
+	body, derr := decodeRequestBody(body, r.Header.Get("Content-Encoding"), limit)
+	if derr != nil {
+		return nil, derr
+	}
 	return body, nil
 }
 
@@ -84,6 +93,10 @@ func (h *Handler) writeBodyError(w http.ResponseWriter, berr *bodyReadError, ant
 	if berr.TooLarge {
 		status = http.StatusRequestEntityTooLarge
 		code = "payload_too_large"
+	}
+	if berr.Status != 0 {
+		status = berr.Status
+		code = "unsupported_encoding"
 	}
 	if anthropic {
 		writeAnthropicError(w, status, typ, berr.Error())
