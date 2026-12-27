@@ -76,6 +76,9 @@ func (h *Handler) readBody(w http.ResponseWriter, r *http.Request) ([]byte, *bod
 	if derr != nil {
 		return nil, derr
 	}
+	// 解压后必须清掉 Content-Encoding：/v1/messages、/v1/responses 会 r.Clone() 后转进
+	// chatCompletions，readBody 会被再调一次；头若还在，已解压的明文会被当成 zstd 再解一遍。
+	r.Header.Del("Content-Encoding")
 	return body, nil
 }
 
