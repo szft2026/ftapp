@@ -1,0 +1,20 @@
+# 敏感信息
+.env
+.env.*
+*.key
+*.pem
+export/
+auths/
+data/
+config.json
+*.zip
+
+# 构建产物 / 本地缓存
+.edgeone/
+node_modules/
+__pycache__/
+*.tmp
+
+# IDE
+.idea/
+.vscode/
