@@ -11,6 +11,7 @@ import (
 	"crypto/tls"
 	"database/sql"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -1850,6 +1851,48 @@ func newUpstreamTransport(fp string) *http.Transport {
 
 // ---------- chat 出站头族（对齐原项目 ChatHeaders 全量） ----------
 
+// buildStableUUID 由 (uid, conversation, purpose) 稳定派生 UUIDv4 形态 36 字符
+// （对齐源项目 buildCacheKey：prompt_cache_key 用）。同 (账号, 会话) 恒得同值 → 上游前缀缓存槽稳定。
+func buildStableUUID(uid, conversation, purpose string) string {
+	in := uid + "|" + conversation
+	if purpose != "" {
+		in += "|" + purpose
+	}
+	sum := sha256.Sum256([]byte(in))
+	var u [16]byte
+	copy(u[:], sum[:16])
+	u[6] = (u[6] & 0x0f) | 0x40 // version 4
+	u[8] = (u[8] & 0x3f) | 0x80 // RFC 4122 variant
+	return fmt.Sprintf("%x-%x-%x-%x-%x", u[0:4], u[4:6], u[6:8], u[8:10], u[10:16])
+}
+
+// buildTimeOrderedUUID 由 (uid, conversation, purpose) 稳定派生 UUIDv7 形态 36 字符
+// （对齐源项目 buildTimeOrderedUUID：X-Conversation-ID 用）。时间位由哈希派生，
+// 同一 (账号, 会话) 恒得同值 → 跨实例/冷启动也是同一个缓存槽。
+func buildTimeOrderedUUID(uid, conversation, purpose string) string {
+	in := uid + "|" + conversation
+	if purpose != "" {
+		in += "|" + purpose
+	}
+	sum := sha256.Sum256([]byte(in))
+	const (
+		anchorMS = int64(1767225600000)                 // 2026-01-01T00:00:00Z
+		windowMS = int64(24 * 30 * 24 * 60 * 60 * 1000) // ≈24 个月
+	)
+	ms := uint64(anchorMS + int64(binary.BigEndian.Uint64(sum[8:16])%uint64(windowMS)))
+	var u [16]byte
+	u[0] = byte(ms >> 40)
+	u[1] = byte(ms >> 32)
+	u[2] = byte(ms >> 24)
+	u[3] = byte(ms >> 16)
+	u[4] = byte(ms >> 8)
+	u[5] = byte(ms)
+	copy(u[6:], sum[:10])
+	u[6] = (u[6] & 0x0f) | 0x70 // version 7
+	u[8] = (u[8] & 0x3f) | 0x80 // RFC 4122 variant
+	return fmt.Sprintf("%x-%x-%x-%x-%x", u[0:4], u[4:6], u[6:8], u[8:10], u[10:16])
+}
+
 // chatIDs 会话级 ID 组：同一入站请求的重试共享同一组（官方一轮内聚合主键不变）。
 type chatIDs struct {
 	conv    string // X-Conversation-ID（UUIDv7 时间有序）
@@ -3127,8 +3170,8 @@ func replyAfterTools(obj map[string]any) bool {
 //   2) DeepSeek 思考默认——thinking.type=enabled + 缺档补 high，客户端显式档位不覆盖
 //   3) 出站强制 stream:true —— 入站缺省非流式由聚合兜底
 //
-// 没抄的：历史裁剪（keepRounds）、prompt_cache_key、品牌词净化（大词表）、
-// reasoning_content 回填/镜像、掩码脱敏。逐条见 README 的"取舍"。
+// 已对齐：prompt_cache_key 注入（按 uid + 会话源稳定派生）。
+// 没抄的：历史裁剪（keepRounds）、reasoning_content 回填/镜像、掩码脱敏。
 
 
 var effortRank = map[string]int{"off": 0, "minimal": 1, "low": 2, "medium": 3, "high": 4, "xhigh": 5, "max": 6}
@@ -3384,6 +3427,30 @@ func dropUnknownKeys(obj map[string]any) {
 // TransformBody 完整出站变换。返回 (出站 body, requestedEffort, effectiveEffort)。
 // accountRealm：账号所属域（global/cn），模型名无显式前缀时用它判定域。
 func TransformBody(src []byte, cfg GwConfig, efforts map[string][]string, accountRealm string) ([]byte, string, string, error) {
+	return transformBody(src, cfg, efforts, accountRealm, "", "", false)
+}
+
+// TransformBodyWithCache 同 TransformBody，另外注入 prompt_cache_key
+// （按 uid + 会话源稳定派生 UUIDv4 形态，对齐源项目 cache_key.go）。
+// 客户端已带 prompt_cache_key 时不覆盖。
+func TransformBodyWithCache(src []byte, cfg GwConfig, efforts map[string][]string, accountRealm, uid, convSource string) ([]byte, string, string, error) {
+	return transformBody(src, cfg, efforts, accountRealm, uid, convSource, true)
+}
+
+func injectPromptCacheKey(obj map[string]any, uid, convSource string) {
+	if v, ok := obj["prompt_cache_key"].(string); ok && v != "" {
+		return
+	}
+	conv := convSource
+	if v, ok := obj["conversation_id"].(string); ok && v != "" {
+		conv = v
+	} else if v, ok := obj["conversationId"].(string); ok && v != "" {
+		conv = v
+	}
+	obj["prompt_cache_key"] = buildStableUUID(uid, conv, "")
+}
+
+func transformBody(src []byte, cfg GwConfig, efforts map[string][]string, accountRealm, uid, convSource string, injectCacheKey bool) ([]byte, string, string, error) {
 	var obj map[string]any
 	if err := json.Unmarshal(src, &obj); err != nil {
 		return src, "", "", nil // 非 JSON 直接透传，错误由上游给
@@ -3450,6 +3517,10 @@ func TransformBody(src []byte, cfg GwConfig, efforts map[string][]string, accoun
 	requested := requestedEffort(obj)
 	injectThinking(obj, cfg.DefaultEffort)
 	effective := normalizeReasoningEffort(obj, efforts, modelName)
+
+	if injectCacheKey {
+		injectPromptCacheKey(obj, uid, convSource)
+	}
 
 	out, err := json.Marshal(obj)
 	if err != nil {
@@ -4116,7 +4187,7 @@ func (a *streamAcc) absorb(chunk map[string]any) {
 		a.Created = int64(v)
 	}
 	if u, ok := chunk["usage"].(map[string]any); ok && len(u) > 0 {
-		a.Usage = u
+		a.Usage = normalizeUsageCacheAliases(u)
 	}
 	choices, _ := chunk["choices"].([]any)
 	for _, c := range choices {
@@ -4312,9 +4383,90 @@ func rebuildChunk(chunk map[string]any) (map[string]any, bool) {
 		}
 	}
 	if u, ok := chunk["usage"].(map[string]any); ok && len(u) > 0 {
-		out["usage"] = u
+		out["usage"] = normalizeUsageCacheAliases(u)
 	}
 	return out, true
+}
+
+// ---------- usage 缓存命中别名归一 ----------
+
+// normalizeUsageCacheAliases 对齐上游 usage 的缓存命中别名（照源项目 usage.go）。
+// 上游有时把真实命中数写在 prompt_tokens_details.cached_tokens，同时把平铺的
+// cached_tokens / cache_read_input_tokens 写成 0；只读平铺别名的客户端会看到 0。
+// 这里在真实命中值 >0 时把几个别名统一成同一个值。
+func normalizeUsageCacheAliases(usage map[string]any) map[string]any {
+	best, ok := bestUsageCacheHitTokens(usage)
+	if !ok || best <= 0 {
+		return usage
+	}
+	out := make(map[string]any, len(usage)+2)
+	for k, v := range usage {
+		out[k] = v
+	}
+	out["cache_read_input_tokens"] = best
+	out["cached_tokens"] = best
+	out["prompt_cache_hit_tokens"] = best
+	pd := cloneUsageDetails(out, "prompt_tokens_details")
+	pd["cached_tokens"] = best
+	out["prompt_tokens_details"] = pd
+	if _, exists := out["input_tokens_details"]; exists {
+		id := cloneUsageDetails(out, "input_tokens_details")
+		id["cached_tokens"] = best
+		out["input_tokens_details"] = id
+	}
+	return out
+}
+
+func bestUsageCacheHitTokens(usage map[string]any) (float64, bool) {
+	paths := []struct {
+		section string
+		key     string
+	}{
+		{"prompt_tokens_details", "cached_tokens"},
+		{"", "prompt_cache_hit_tokens"},
+		{"", "cache_read_input_tokens"},
+		{"", "cached_tokens"},
+		{"input_tokens_details", "cached_tokens"},
+	}
+	for _, p := range paths {
+		var value any
+		if p.section == "" {
+			value = usage[p.key]
+		} else if d, ok := usage[p.section].(map[string]any); ok {
+			value = d[p.key]
+		}
+		if n, ok := positiveUsageNumber(value); ok {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+func positiveUsageNumber(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, n > 0
+	case float32:
+		return float64(n), n > 0
+	case int:
+		return float64(n), n > 0
+	case int64:
+		return float64(n), n > 0
+	case json.Number:
+		f, err := n.Float64()
+		return f, err == nil && f > 0
+	}
+	return 0, false
+}
+
+func cloneUsageDetails(usage map[string]any, key string) map[string]any {
+	out := map[string]any{}
+	if d, ok := usage[key].(map[string]any); ok {
+		for k, v := range d {
+			out[k] = v
+		}
+	}
+	return out
 }
 
 // RelayStream 把上游流转成客户端 SSE。空帧跳过，终止写 [DONE]。
@@ -4471,6 +4623,13 @@ func responsesToChat(src []byte) (chatBody []byte, modelEcho string, wantStream 
 	if v, ok := req["stop"]; ok {
 		chat["stop"] = v
 	}
+	// 会话/缓存键透传（对齐源项目 responses.go）：Codex 客户端按会话发 prompt_cache_key，
+	// 丢掉就只能靠内容派生会话键；conversation_id 同理。
+	for _, k := range []string{"prompt_cache_key", "conversation_id", "conversationId", "metadata", "user"} {
+		if v, ok := req[k]; ok {
+			chat[k] = v
+		}
+	}
 
 	chatBody, err = json.Marshal(chat)
 	return chatBody, modelEcho, wantStream, err
@@ -4543,12 +4702,85 @@ func chatToResponse(chat map[string]any) map[string]any {
 		"parallel_tool_calls": true,
 	}
 	if u, ok := chat["usage"].(map[string]any); ok {
-		resp["usage"] = map[string]any{
-			"input_tokens": u["prompt_tokens"], "output_tokens": u["completion_tokens"],
-			"total_tokens": u["total_tokens"],
-		}
+		resp["usage"] = convertResponsesUsage(u)
 	}
 	return resp
+}
+
+// convertResponsesUsage chat usage → Responses API usage 形状（对齐源项目 convertUsage）：
+//   - input_tokens_details.cached_tokens：Codex 等客户端据此显示缓存命中
+//   - output_tokens_details.reasoning_tokens：思考 token 单独列，不计入正文
+func convertResponsesUsage(u map[string]any) map[string]any {
+	out := map[string]any{}
+	if v, ok := u["prompt_tokens"]; ok {
+		out["input_tokens"] = v
+	}
+	if v, ok := u["completion_tokens"]; ok {
+		out["output_tokens"] = v
+	}
+	if v, ok := u["total_tokens"]; ok {
+		out["total_tokens"] = v
+	}
+	inputDetails := map[string]any{}
+	if c, ok := usageCachedTokens(u); ok {
+		inputDetails["cached_tokens"] = c
+	}
+	if d, ok := u["prompt_tokens_details"].(map[string]any); ok {
+		for k, v := range d {
+			if k != "cached_tokens" && v != nil {
+				inputDetails[k] = v
+			}
+		}
+	}
+	out["input_tokens_details"] = inputDetails
+
+	outputDetails := map[string]any{"reasoning_tokens": float64(0)}
+	if v, ok := usageReasoningTokens(u); ok {
+		outputDetails["reasoning_tokens"] = v
+	}
+	if d, ok := u["completion_tokens_details"].(map[string]any); ok {
+		for k, v := range d {
+			if k != "reasoning_tokens" && v != nil {
+				outputDetails[k] = v
+			}
+		}
+	}
+	out["output_tokens_details"] = outputDetails
+	return out
+}
+
+// usageCachedTokens 取缓存命中数：prompt_tokens_details.cached_tokens →
+// prompt_cache_hit_tokens → cache_read_input_tokens → cached_tokens。
+func usageCachedTokens(u map[string]any) (float64, bool) {
+	best, ok := 0.0, false
+	if d, isMap := u["prompt_tokens_details"].(map[string]any); isMap {
+		if n, hit := positiveUsageNumber(d["cached_tokens"]); hit {
+			best, ok = n, true
+		}
+	}
+	if !ok {
+		for _, k := range []string{"prompt_cache_hit_tokens", "cache_read_input_tokens", "cached_tokens"} {
+			if n, hit := positiveUsageNumber(u[k]); hit {
+				best, ok = n, true
+				break
+			}
+		}
+	}
+	return best, ok
+}
+
+// usageReasoningTokens 取思考 token 数：优先 completion_tokens_details.reasoning_tokens，
+// 为 0/缺省时退 completion_thinking_tokens（只认正数）。
+func usageReasoningTokens(u map[string]any) (float64, bool) {
+	if d, ok := u["completion_tokens_details"].(map[string]any); ok {
+		if n, hit := positiveUsageNumber(d["reasoning_tokens"]); hit {
+			return n, true
+		}
+	}
+	if n, hit := positiveUsageNumber(u["completion_thinking_tokens"]); hit {
+		return n, true
+	}
+	return 0, false
 }
 
 // relayResponsesStream chat SSE → responses SSE 事件序列。
@@ -5087,13 +5319,14 @@ func anthropicUsage(v any) map[string]any {
 	if n, ok := u["completion_tokens"]; ok {
 		out["output_tokens"] = n
 	}
-	if n, ok := u["prompt_cache_hit_tokens"]; ok {
+	if n, ok := usageCachedTokens(u); ok {
 		out["cache_read_input_tokens"] = n
 	}
 	if n, ok := u["prompt_cache_write_tokens"]; ok {
 		out["cache_creation_input_tokens"] = n
 	}
-	sub := asNum(u["prompt_cache_hit_tokens"]) + asNum(u["prompt_cache_write_tokens"])
+	hit, _ := usageCachedTokens(u)
+	sub := hit + asNum(u["prompt_cache_write_tokens"])
 	if sub > 0 {
 		in := asNum(out["input_tokens"]) - sub
 		if in < 0 {
@@ -5686,7 +5919,7 @@ func (w *messagesWriter) handleChunk(obj map[string]any) error {
 		return err
 	}
 	if u, ok := obj["usage"].(map[string]any); ok {
-		w.x.usage = u
+		w.x.usage = normalizeUsageCacheAliases(u)
 	}
 	chs, _ := obj["choices"].([]any)
 	if len(chs) == 0 {
@@ -6578,6 +6811,7 @@ func sessionKeyFrom(body []byte, r *http.Request) string {
 	var obj struct {
 		ConversationID  string `json:"conversation_id"`
 		ConversationID2 string `json:"conversationId"`
+		PromptCacheKey  string `json:"prompt_cache_key"`
 		Metadata        struct {
 			ConversationID  string `json:"conversation_id"`
 			ConversationID2 string `json:"conversationId"`
@@ -6601,6 +6835,9 @@ func sessionKeyFrom(body []byte, r *http.Request) string {
 	}
 	if obj.Metadata.ConversationID2 != "" {
 		return "c:" + obj.Metadata.ConversationID2
+	}
+	if obj.PromptCacheKey != "" {
+		return "k:" + obj.PromptCacheKey
 	}
 	var sys, user string
 	for _, m := range obj.Messages {
@@ -6704,13 +6941,17 @@ func (g *gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			lastMsg, lastStatus = err.Error(), 503
 			continue
 		}
-		out, _, _, err := TransformBody(body, g.cfg, nil, cred.Realm)
+		out, _, _, err := TransformBodyWithCache(body, g.cfg, nil, cred.Realm, cred.UID, sessKey)
 		if err != nil {
 			writeAPIError(w, 500, "server_error", err.Error())
 			return
 		}
 		ids := newChatIDs()
-		if stickyConv != "" {
+		if sessKey != "" {
+			// 稳定派生会话级 X-Conversation-ID（对齐源项目）：同一账号同一会话
+			// 跨实例/冷启动也是同一个值 → 上游前缀缓存槽稳定。
+			ids.conv = buildTimeOrderedUUID(cred.UID, sessKey, "")
+		} else if stickyConv != "" {
 			ids.conv = stickyConv
 		}
 		if turnReq != "" {
@@ -6868,13 +7109,15 @@ func (g *gateway) responses(w http.ResponseWriter, r *http.Request) {
 			lastMsg, lastStatus = err.Error(), 503
 			continue
 		}
-		out, _, _, err := TransformBody(chatBody, g.cfg, nil, cred.Realm)
+		out, _, _, err := TransformBodyWithCache(chatBody, g.cfg, nil, cred.Realm, cred.UID, sessKey)
 		if err != nil {
 			writeAPIError(w, 500, "server_error", err.Error())
 			return
 		}
 		ids := newChatIDs()
-		if stickyConv != "" {
+		if sessKey != "" {
+			ids.conv = buildTimeOrderedUUID(cred.UID, sessKey, "")
+		} else if stickyConv != "" {
 			ids.conv = stickyConv
 		}
 		if turnReq != "" {

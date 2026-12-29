@@ -87,7 +87,7 @@ func (a *streamAcc) absorb(chunk map[string]any) {
 		a.Created = int64(v)
 	}
 	if u, ok := chunk["usage"].(map[string]any); ok && len(u) > 0 {
-		a.Usage = u
+		a.Usage = normalizeUsageCacheAliases(u)
 	}
 	choices, _ := chunk["choices"].([]any)
 	for _, c := range choices {
@@ -283,9 +283,90 @@ func rebuildChunk(chunk map[string]any) (map[string]any, bool) {
 		}
 	}
 	if u, ok := chunk["usage"].(map[string]any); ok && len(u) > 0 {
-		out["usage"] = u
+		out["usage"] = normalizeUsageCacheAliases(u)
 	}
 	return out, true
+}
+
+// ---------- usage 缓存命中别名归一 ----------
+
+// normalizeUsageCacheAliases 对齐上游 usage 的缓存命中别名（照源项目 usage.go）。
+// 上游有时把真实命中数写在 prompt_tokens_details.cached_tokens，同时把平铺的
+// cached_tokens / cache_read_input_tokens 写成 0；只读平铺别名的客户端会看到 0。
+// 这里在真实命中值 >0 时把几个别名统一成同一个值。
+func normalizeUsageCacheAliases(usage map[string]any) map[string]any {
+	best, ok := bestUsageCacheHitTokens(usage)
+	if !ok || best <= 0 {
+		return usage
+	}
+	out := make(map[string]any, len(usage)+2)
+	for k, v := range usage {
+		out[k] = v
+	}
+	out["cache_read_input_tokens"] = best
+	out["cached_tokens"] = best
+	out["prompt_cache_hit_tokens"] = best
+	pd := cloneUsageDetails(out, "prompt_tokens_details")
+	pd["cached_tokens"] = best
+	out["prompt_tokens_details"] = pd
+	if _, exists := out["input_tokens_details"]; exists {
+		id := cloneUsageDetails(out, "input_tokens_details")
+		id["cached_tokens"] = best
+		out["input_tokens_details"] = id
+	}
+	return out
+}
+
+func bestUsageCacheHitTokens(usage map[string]any) (float64, bool) {
+	paths := []struct {
+		section string
+		key     string
+	}{
+		{"prompt_tokens_details", "cached_tokens"},
+		{"", "prompt_cache_hit_tokens"},
+		{"", "cache_read_input_tokens"},
+		{"", "cached_tokens"},
+		{"input_tokens_details", "cached_tokens"},
+	}
+	for _, p := range paths {
+		var value any
+		if p.section == "" {
+			value = usage[p.key]
+		} else if d, ok := usage[p.section].(map[string]any); ok {
+			value = d[p.key]
+		}
+		if n, ok := positiveUsageNumber(value); ok {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+func positiveUsageNumber(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, n > 0
+	case float32:
+		return float64(n), n > 0
+	case int:
+		return float64(n), n > 0
+	case int64:
+		return float64(n), n > 0
+	case json.Number:
+		f, err := n.Float64()
+		return f, err == nil && f > 0
+	}
+	return 0, false
+}
+
+func cloneUsageDetails(usage map[string]any, key string) map[string]any {
+	out := map[string]any{}
+	if d, ok := usage[key].(map[string]any); ok {
+		for k, v := range d {
+			out[k] = v
+		}
+	}
+	return out
 }
 
 // RelayStream 把上游流转成客户端 SSE。空帧跳过，终止写 [DONE]。

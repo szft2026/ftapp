@@ -11,6 +11,8 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -75,6 +77,48 @@ func newUpstreamTransport(fp string) *http.Transport {
 }
 
 // ---------- chat 出站头族（对齐原项目 ChatHeaders 全量） ----------
+
+// buildStableUUID 由 (uid, conversation, purpose) 稳定派生 UUIDv4 形态 36 字符
+// （对齐源项目 buildCacheKey：prompt_cache_key 用）。同 (账号, 会话) 恒得同值 → 上游前缀缓存槽稳定。
+func buildStableUUID(uid, conversation, purpose string) string {
+	in := uid + "|" + conversation
+	if purpose != "" {
+		in += "|" + purpose
+	}
+	sum := sha256.Sum256([]byte(in))
+	var u [16]byte
+	copy(u[:], sum[:16])
+	u[6] = (u[6] & 0x0f) | 0x40 // version 4
+	u[8] = (u[8] & 0x3f) | 0x80 // RFC 4122 variant
+	return fmt.Sprintf("%x-%x-%x-%x-%x", u[0:4], u[4:6], u[6:8], u[8:10], u[10:16])
+}
+
+// buildTimeOrderedUUID 由 (uid, conversation, purpose) 稳定派生 UUIDv7 形态 36 字符
+// （对齐源项目 buildTimeOrderedUUID：X-Conversation-ID 用）。时间位由哈希派生，
+// 同一 (账号, 会话) 恒得同值 → 跨实例/冷启动也是同一个缓存槽。
+func buildTimeOrderedUUID(uid, conversation, purpose string) string {
+	in := uid + "|" + conversation
+	if purpose != "" {
+		in += "|" + purpose
+	}
+	sum := sha256.Sum256([]byte(in))
+	const (
+		anchorMS = int64(1767225600000)                 // 2026-01-01T00:00:00Z
+		windowMS = int64(24 * 30 * 24 * 60 * 60 * 1000) // ≈24 个月
+	)
+	ms := uint64(anchorMS + int64(binary.BigEndian.Uint64(sum[8:16])%uint64(windowMS)))
+	var u [16]byte
+	u[0] = byte(ms >> 40)
+	u[1] = byte(ms >> 32)
+	u[2] = byte(ms >> 24)
+	u[3] = byte(ms >> 16)
+	u[4] = byte(ms >> 8)
+	u[5] = byte(ms)
+	copy(u[6:], sum[:10])
+	u[6] = (u[6] & 0x0f) | 0x70 // version 7
+	u[8] = (u[8] & 0x3f) | 0x80 // RFC 4122 variant
+	return fmt.Sprintf("%x-%x-%x-%x-%x", u[0:4], u[4:6], u[6:8], u[8:10], u[10:16])
+}
 
 // chatIDs 会话级 ID 组：同一入站请求的重试共享同一组（官方一轮内聚合主键不变）。
 type chatIDs struct {

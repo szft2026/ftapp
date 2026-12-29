@@ -5,8 +5,8 @@ package main
 //   2) DeepSeek 思考默认——thinking.type=enabled + 缺档补 high，客户端显式档位不覆盖
 //   3) 出站强制 stream:true —— 入站缺省非流式由聚合兜底
 //
-// 没抄的：历史裁剪（keepRounds）、prompt_cache_key、品牌词净化（大词表）、
-// reasoning_content 回填/镜像、掩码脱敏。逐条见 README 的"取舍"。
+// 已对齐：prompt_cache_key 注入（按 uid + 会话源稳定派生）。
+// 没抄的：历史裁剪（keepRounds）、reasoning_content 回填/镜像、掩码脱敏。
 
 import (
 	"encoding/json"
@@ -266,6 +266,30 @@ func dropUnknownKeys(obj map[string]any) {
 // TransformBody 完整出站变换。返回 (出站 body, requestedEffort, effectiveEffort)。
 // accountRealm：账号所属域（global/cn），模型名无显式前缀时用它判定域。
 func TransformBody(src []byte, cfg GwConfig, efforts map[string][]string, accountRealm string) ([]byte, string, string, error) {
+	return transformBody(src, cfg, efforts, accountRealm, "", "", false)
+}
+
+// TransformBodyWithCache 同 TransformBody，另外注入 prompt_cache_key
+// （按 uid + 会话源稳定派生 UUIDv4 形态，对齐源项目 cache_key.go）。
+// 客户端已带 prompt_cache_key 时不覆盖。
+func TransformBodyWithCache(src []byte, cfg GwConfig, efforts map[string][]string, accountRealm, uid, convSource string) ([]byte, string, string, error) {
+	return transformBody(src, cfg, efforts, accountRealm, uid, convSource, true)
+}
+
+func injectPromptCacheKey(obj map[string]any, uid, convSource string) {
+	if v, ok := obj["prompt_cache_key"].(string); ok && v != "" {
+		return
+	}
+	conv := convSource
+	if v, ok := obj["conversation_id"].(string); ok && v != "" {
+		conv = v
+	} else if v, ok := obj["conversationId"].(string); ok && v != "" {
+		conv = v
+	}
+	obj["prompt_cache_key"] = buildStableUUID(uid, conv, "")
+}
+
+func transformBody(src []byte, cfg GwConfig, efforts map[string][]string, accountRealm, uid, convSource string, injectCacheKey bool) ([]byte, string, string, error) {
 	var obj map[string]any
 	if err := json.Unmarshal(src, &obj); err != nil {
 		return src, "", "", nil // 非 JSON 直接透传，错误由上游给
@@ -332,6 +356,10 @@ func TransformBody(src []byte, cfg GwConfig, efforts map[string][]string, accoun
 	requested := requestedEffort(obj)
 	injectThinking(obj, cfg.DefaultEffort)
 	effective := normalizeReasoningEffort(obj, efforts, modelName)
+
+	if injectCacheKey {
+		injectPromptCacheKey(obj, uid, convSource)
+	}
 
 	out, err := json.Marshal(obj)
 	if err != nil {

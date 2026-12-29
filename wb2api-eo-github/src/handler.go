@@ -477,6 +477,7 @@ func sessionKeyFrom(body []byte, r *http.Request) string {
 	var obj struct {
 		ConversationID  string `json:"conversation_id"`
 		ConversationID2 string `json:"conversationId"`
+		PromptCacheKey  string `json:"prompt_cache_key"`
 		Metadata        struct {
 			ConversationID  string `json:"conversation_id"`
 			ConversationID2 string `json:"conversationId"`
@@ -500,6 +501,9 @@ func sessionKeyFrom(body []byte, r *http.Request) string {
 	}
 	if obj.Metadata.ConversationID2 != "" {
 		return "c:" + obj.Metadata.ConversationID2
+	}
+	if obj.PromptCacheKey != "" {
+		return "k:" + obj.PromptCacheKey
 	}
 	var sys, user string
 	for _, m := range obj.Messages {
@@ -603,13 +607,17 @@ func (g *gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			lastMsg, lastStatus = err.Error(), 503
 			continue
 		}
-		out, _, _, err := TransformBody(body, g.cfg, nil, cred.Realm)
+		out, _, _, err := TransformBodyWithCache(body, g.cfg, nil, cred.Realm, cred.UID, sessKey)
 		if err != nil {
 			writeAPIError(w, 500, "server_error", err.Error())
 			return
 		}
 		ids := newChatIDs()
-		if stickyConv != "" {
+		if sessKey != "" {
+			// 稳定派生会话级 X-Conversation-ID（对齐源项目）：同一账号同一会话
+			// 跨实例/冷启动也是同一个值 → 上游前缀缓存槽稳定。
+			ids.conv = buildTimeOrderedUUID(cred.UID, sessKey, "")
+		} else if stickyConv != "" {
 			ids.conv = stickyConv
 		}
 		if turnReq != "" {
@@ -767,13 +775,15 @@ func (g *gateway) responses(w http.ResponseWriter, r *http.Request) {
 			lastMsg, lastStatus = err.Error(), 503
 			continue
 		}
-		out, _, _, err := TransformBody(chatBody, g.cfg, nil, cred.Realm)
+		out, _, _, err := TransformBodyWithCache(chatBody, g.cfg, nil, cred.Realm, cred.UID, sessKey)
 		if err != nil {
 			writeAPIError(w, 500, "server_error", err.Error())
 			return
 		}
 		ids := newChatIDs()
-		if stickyConv != "" {
+		if sessKey != "" {
+			ids.conv = buildTimeOrderedUUID(cred.UID, sessKey, "")
+		} else if stickyConv != "" {
 			ids.conv = stickyConv
 		}
 		if turnReq != "" {

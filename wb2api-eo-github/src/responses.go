@@ -121,6 +121,13 @@ func responsesToChat(src []byte) (chatBody []byte, modelEcho string, wantStream 
 	if v, ok := req["stop"]; ok {
 		chat["stop"] = v
 	}
+	// 会话/缓存键透传（对齐源项目 responses.go）：Codex 客户端按会话发 prompt_cache_key，
+	// 丢掉就只能靠内容派生会话键；conversation_id 同理。
+	for _, k := range []string{"prompt_cache_key", "conversation_id", "conversationId", "metadata", "user"} {
+		if v, ok := req[k]; ok {
+			chat[k] = v
+		}
+	}
 
 	chatBody, err = json.Marshal(chat)
 	return chatBody, modelEcho, wantStream, err
@@ -193,12 +200,85 @@ func chatToResponse(chat map[string]any) map[string]any {
 		"parallel_tool_calls": true,
 	}
 	if u, ok := chat["usage"].(map[string]any); ok {
-		resp["usage"] = map[string]any{
-			"input_tokens": u["prompt_tokens"], "output_tokens": u["completion_tokens"],
-			"total_tokens": u["total_tokens"],
-		}
+		resp["usage"] = convertResponsesUsage(u)
 	}
 	return resp
+}
+
+// convertResponsesUsage chat usage → Responses API usage 形状（对齐源项目 convertUsage）：
+//   - input_tokens_details.cached_tokens：Codex 等客户端据此显示缓存命中
+//   - output_tokens_details.reasoning_tokens：思考 token 单独列，不计入正文
+func convertResponsesUsage(u map[string]any) map[string]any {
+	out := map[string]any{}
+	if v, ok := u["prompt_tokens"]; ok {
+		out["input_tokens"] = v
+	}
+	if v, ok := u["completion_tokens"]; ok {
+		out["output_tokens"] = v
+	}
+	if v, ok := u["total_tokens"]; ok {
+		out["total_tokens"] = v
+	}
+	inputDetails := map[string]any{}
+	if c, ok := usageCachedTokens(u); ok {
+		inputDetails["cached_tokens"] = c
+	}
+	if d, ok := u["prompt_tokens_details"].(map[string]any); ok {
+		for k, v := range d {
+			if k != "cached_tokens" && v != nil {
+				inputDetails[k] = v
+			}
+		}
+	}
+	out["input_tokens_details"] = inputDetails
+
+	outputDetails := map[string]any{"reasoning_tokens": float64(0)}
+	if v, ok := usageReasoningTokens(u); ok {
+		outputDetails["reasoning_tokens"] = v
+	}
+	if d, ok := u["completion_tokens_details"].(map[string]any); ok {
+		for k, v := range d {
+			if k != "reasoning_tokens" && v != nil {
+				outputDetails[k] = v
+			}
+		}
+	}
+	out["output_tokens_details"] = outputDetails
+	return out
+}
+
+// usageCachedTokens 取缓存命中数：prompt_tokens_details.cached_tokens →
+// prompt_cache_hit_tokens → cache_read_input_tokens → cached_tokens。
+func usageCachedTokens(u map[string]any) (float64, bool) {
+	best, ok := 0.0, false
+	if d, isMap := u["prompt_tokens_details"].(map[string]any); isMap {
+		if n, hit := positiveUsageNumber(d["cached_tokens"]); hit {
+			best, ok = n, true
+		}
+	}
+	if !ok {
+		for _, k := range []string{"prompt_cache_hit_tokens", "cache_read_input_tokens", "cached_tokens"} {
+			if n, hit := positiveUsageNumber(u[k]); hit {
+				best, ok = n, true
+				break
+			}
+		}
+	}
+	return best, ok
+}
+
+// usageReasoningTokens 取思考 token 数：优先 completion_tokens_details.reasoning_tokens，
+// 为 0/缺省时退 completion_thinking_tokens（只认正数）。
+func usageReasoningTokens(u map[string]any) (float64, bool) {
+	if d, ok := u["completion_tokens_details"].(map[string]any); ok {
+		if n, hit := positiveUsageNumber(d["reasoning_tokens"]); hit {
+			return n, true
+		}
+	}
+	if n, hit := positiveUsageNumber(u["completion_thinking_tokens"]); hit {
+		return n, true
+	}
+	return 0, false
 }
 
 // relayResponsesStream chat SSE → responses SSE 事件序列。

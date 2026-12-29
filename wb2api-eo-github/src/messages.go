@@ -181,13 +181,14 @@ func anthropicUsage(v any) map[string]any {
 	if n, ok := u["completion_tokens"]; ok {
 		out["output_tokens"] = n
 	}
-	if n, ok := u["prompt_cache_hit_tokens"]; ok {
+	if n, ok := usageCachedTokens(u); ok {
 		out["cache_read_input_tokens"] = n
 	}
 	if n, ok := u["prompt_cache_write_tokens"]; ok {
 		out["cache_creation_input_tokens"] = n
 	}
-	sub := asNum(u["prompt_cache_hit_tokens"]) + asNum(u["prompt_cache_write_tokens"])
+	hit, _ := usageCachedTokens(u)
+	sub := hit + asNum(u["prompt_cache_write_tokens"])
 	if sub > 0 {
 		in := asNum(out["input_tokens"]) - sub
 		if in < 0 {
@@ -780,7 +781,7 @@ func (w *messagesWriter) handleChunk(obj map[string]any) error {
 		return err
 	}
 	if u, ok := obj["usage"].(map[string]any); ok {
-		w.x.usage = u
+		w.x.usage = normalizeUsageCacheAliases(u)
 	}
 	chs, _ := obj["choices"].([]any)
 	if len(chs) == 0 {
