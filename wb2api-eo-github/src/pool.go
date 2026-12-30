@@ -236,8 +236,10 @@ func (p *accountPool) persist(fn func(pgBackend) error) {
 	}
 }
 
-func (p *accountPool) markSuccess(uid string) {
+func (p *accountPool) markSuccess(uid, model string) {
 	now := time.Now()
+	var mcCopy map[string]modelCooldown
+	changed := false
 	p.mu.Lock()
 	if a := p.byUIDLocked(uid); a != nil {
 		a.LastUsedAt = sql.NullTime{Time: now, Valid: true}
@@ -245,9 +247,32 @@ func (p *accountPool) markSuccess(uid string) {
 		a.CooldownUntil = sql.NullTime{}
 		a.CooldownKind = ""
 		a.CooldownReason = ""
+		if len(a.ModelCooldowns) > 0 {
+			if model != "" {
+				if _, ok := a.ModelCooldowns[model]; ok {
+					delete(a.ModelCooldowns, model)
+					changed = true
+				}
+			}
+			for k, v := range a.ModelCooldowns {
+				if !v.Until.After(now) {
+					delete(a.ModelCooldowns, k)
+					changed = true
+				}
+			}
+			if changed {
+				mcCopy = map[string]modelCooldown{}
+				for k, v := range a.ModelCooldowns {
+					mcCopy[k] = v
+				}
+			}
+		}
 	}
 	p.mu.Unlock()
 	p.persist(func(s pgBackend) error { return s.markSuccess(uid) })
+	if changed {
+		p.persist(func(s pgBackend) error { return s.setModelCooldowns(uid, mcCopy) })
+	}
 }
 
 func (p *accountPool) markSoft(uid, reason string, d time.Duration) {

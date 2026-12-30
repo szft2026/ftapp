@@ -1047,8 +1047,10 @@ func (p *accountPool) persist(fn func(pgBackend) error) {
 	}
 }
 
-func (p *accountPool) markSuccess(uid string) {
+func (p *accountPool) markSuccess(uid, model string) {
 	now := time.Now()
+	var mcCopy map[string]modelCooldown
+	changed := false
 	p.mu.Lock()
 	if a := p.byUIDLocked(uid); a != nil {
 		a.LastUsedAt = sql.NullTime{Time: now, Valid: true}
@@ -1056,9 +1058,32 @@ func (p *accountPool) markSuccess(uid string) {
 		a.CooldownUntil = sql.NullTime{}
 		a.CooldownKind = ""
 		a.CooldownReason = ""
+		if len(a.ModelCooldowns) > 0 {
+			if model != "" {
+				if _, ok := a.ModelCooldowns[model]; ok {
+					delete(a.ModelCooldowns, model)
+					changed = true
+				}
+			}
+			for k, v := range a.ModelCooldowns {
+				if !v.Until.After(now) {
+					delete(a.ModelCooldowns, k)
+					changed = true
+				}
+			}
+			if changed {
+				mcCopy = map[string]modelCooldown{}
+				for k, v := range a.ModelCooldowns {
+					mcCopy[k] = v
+				}
+			}
+		}
 	}
 	p.mu.Unlock()
 	p.persist(func(s pgBackend) error { return s.markSuccess(uid) })
+	if changed {
+		p.persist(func(s pgBackend) error { return s.setModelCooldowns(uid, mcCopy) })
+	}
 }
 
 func (p *accountPool) markSoft(uid, reason string, d time.Duration) {
@@ -6964,7 +6989,7 @@ func (g *gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if resp.StatusCode == 200 {
-			g.pool.markSuccess(acc.UID); g.pool.stickySet(sessKey, acc.UID, ids.conv, bareModel)
+			g.pool.markSuccess(acc.UID, bareModel); g.pool.stickySet(sessKey, acc.UID, ids.conv, bareModel)
 			g.writeChatOK(w, resp, wantStream, modelEcho)
 			return
 		}
@@ -6974,7 +6999,7 @@ func (g *gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if nb, ok := fixAfterTools(out); ok {
 				if resp2, err2 := g.doChatWithBusyRetry(r.Context(), cred, nb, ids); err2 == nil {
 					if resp2.StatusCode == 200 {
-						g.pool.markSuccess(acc.UID); g.pool.stickySet(sessKey, acc.UID, ids.conv, bareModel)
+						g.pool.markSuccess(acc.UID, bareModel); g.pool.stickySet(sessKey, acc.UID, ids.conv, bareModel)
 						g.writeChatOK(w, resp2, wantStream, modelEcho)
 						return
 					}
@@ -6989,7 +7014,7 @@ func (g *gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				g.pool.updateCred(cred)
 				if resp2, err2 := g.doChatWithBusyRetry(r.Context(), cred, out, ids); err2 == nil {
 					if resp2.StatusCode == 200 {
-						g.pool.markSuccess(acc.UID); g.pool.stickySet(sessKey, acc.UID, ids.conv, bareModel)
+						g.pool.markSuccess(acc.UID, bareModel); g.pool.stickySet(sessKey, acc.UID, ids.conv, bareModel)
 						g.writeChatOK(w, resp2, wantStream, modelEcho)
 						return
 					}
@@ -7130,7 +7155,7 @@ func (g *gateway) responses(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if resp.StatusCode == 200 {
-			g.pool.markSuccess(acc.UID); g.pool.stickySet(sessKey, acc.UID, ids.conv, bareModel)
+			g.pool.markSuccess(acc.UID, bareModel); g.pool.stickySet(sessKey, acc.UID, ids.conv, bareModel)
 			g.writeResponsesOK(w, resp, wantStream, modelEcho)
 			return
 		}
@@ -7139,7 +7164,7 @@ func (g *gateway) responses(w http.ResponseWriter, r *http.Request) {
 			if nb, ok := fixAfterTools(out); ok {
 				if resp2, err2 := g.doChatWithBusyRetry(r.Context(), cred, nb, ids); err2 == nil {
 					if resp2.StatusCode == 200 {
-						g.pool.markSuccess(acc.UID); g.pool.stickySet(sessKey, acc.UID, ids.conv, bareModel)
+						g.pool.markSuccess(acc.UID, bareModel); g.pool.stickySet(sessKey, acc.UID, ids.conv, bareModel)
 						g.writeResponsesOK(w, resp2, wantStream, modelEcho)
 						return
 					}
@@ -7153,7 +7178,7 @@ func (g *gateway) responses(w http.ResponseWriter, r *http.Request) {
 				g.pool.updateCred(cred)
 				if resp2, err2 := g.doChatWithBusyRetry(r.Context(), cred, out, ids); err2 == nil {
 					if resp2.StatusCode == 200 {
-						g.pool.markSuccess(acc.UID); g.pool.stickySet(sessKey, acc.UID, ids.conv, bareModel)
+						g.pool.markSuccess(acc.UID, bareModel); g.pool.stickySet(sessKey, acc.UID, ids.conv, bareModel)
 						g.writeResponsesOK(w, resp2, wantStream, modelEcho)
 						return
 					}
