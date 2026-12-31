@@ -756,12 +756,18 @@ func (s *Scheduler) runCheckin(ctx context.Context, spread bool) {
 		// 白白多一次风控面。故国际版走「先查 status，仅 active 且当日未签才 claim」。
 		// 经 auth.Realm() 统一判定：逃生门（global.enabled=false）下 global 账号被降级
 		// 为 cn、按 CN 处理——这是逃生门的刻意语义（纯 CN 部署锁死一切 global）。
-		if a.IsGlobal() {
-			s.checkinGlobal(a)
-			continue
-		}
 		if !plan.wait(ctx, st.UID) {
 			return // ctx 取消：剩余账号下轮再签
+		}
+		if a.IsGlobal() {
+			// 国际版同样受账号摊开约束（等完 plan.wait 再查状态/签到）：此前它排在
+			// plan.wait 之前，所有 global 号会在同一秒一起打上游，与 CN 号错开的
+			// 初衷相反。失败也按同一口径排补签（见 checkinGlobal 返回值）。
+			done, cerr := s.checkinGlobal(a)
+			if !done && checkinRetryable(cerr) {
+				retryUIDs = append(retryUIDs, st.UID)
+			}
+			continue
 		}
 		// 企业版无签到体系：上游对 POST /v2/billing/meter/daily-checkin 直接
 		// 400 code 10001「企业账号不支持该操作」。跳过签到，但**不 continue**——

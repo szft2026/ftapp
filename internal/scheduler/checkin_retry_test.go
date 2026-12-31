@@ -135,6 +135,51 @@ func TestCheckinDeferredRetrySucceeds(t *testing.T) {
 	t.Fatalf("补签窗口内没有签成（调用 %d 次）", f.checkinNew.Load())
 }
 
+// 国际版签到瞬时失败同样进补签队列（此前 global 号既不摊开也不补签）。
+func TestCheckinGlobalDeferredRetrySucceeds(t *testing.T) {
+	withGlobalSwitch(t)
+	shrinkRetryDelays(t, 30*time.Millisecond, 60*time.Millisecond)
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/checkin-activity-status"):
+			w.Write([]byte(`{"code":0,"data":{"active":true,"today_checked_in":false,"daily_credit":25}}`))
+		case strings.HasSuffix(r.URL.Path, "/daily-checkin"):
+			if calls.Add(1) <= 3 { // 主批 3 次调用（首次 + 2 次内联重试）全失败
+				w.WriteHeader(http.StatusInternalServerError)
+				w.Write([]byte(`{"code":10001,"msg":"签到失败，请稍后重试"}`))
+				return
+			}
+			w.Write([]byte(`{"code":0,"data":{}}`))
+		default:
+			w.Write([]byte(`{"code":0,"data":{}}`))
+		}
+	}))
+	defer srv.Close()
+
+	p := pool.New("")
+	p.Add(globalAccount(t, "g1"))
+	up := &upstream.Client{HTTP: srv.Client(), GlobalEnabled: true,
+		ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, ChatBaseGlobal: srv.URL, BillingBaseGlobal: srv.URL}
+	s := New(Config{Pool: p, Upstream: up})
+
+	s.RunCheckinNow()
+	if p.CheckinDoneToday("g1") {
+		t.Fatal("主批全败，此刻不该记为已签到（前提失败）")
+	}
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		if p.CheckinDoneToday("g1") {
+			if n := calls.Load(); n < 4 {
+				t.Fatalf("补签调用数=%d，期望主批 3 次 + 补签至少 1 次", n)
+			}
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("补签窗口内没有签成（调用 %d 次）", calls.Load())
+}
+
 // 已经签成的账号不再补签（用户在手机上签了、或上一轮补签成功）。
 func TestCheckinRetrySkipsAlreadyDone(t *testing.T) {
 	shrinkRetryDelays(t, 20*time.Millisecond)
