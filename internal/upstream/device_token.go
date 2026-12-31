@@ -25,15 +25,25 @@ import (
 )
 
 var (
-	errDeviceTokenTooLarge = errors.New("device token too large (max 4096 bytes)")
+	errDeviceTokenTooLarge = errors.New("device token too large (exceeds DeviceTokenMaxLen)")
 	errDeviceTokenInvalid  = errors.New("device token must be single-line visible ASCII")
 )
 
 // deviceTokenFileTTL 外部文件热读缓存：社区口径 5 秒（供给器 3–4 分钟刷新一次）。
 const deviceTokenFileTTL = 5 * time.Second
 
-// DeviceTokenMaxLen 令牌最大字节数。真机 v3 令牌实测 1.2–1.3KB，取社区口径 4KB 上限。
-const DeviceTokenMaxLen = 4096
+// DeviceTokenMaxLen 令牌最大字节数（默认 64KiB）。真机 5.13.x v3 令牌实测 22–30KB
+// （随软件清单体量增长，1.2KB 为干净机器口径），旧 4096 上限会误拒真令牌（issue #441）。
+// 可经 SetDeviceTokenMaxLen / config device_token_max_len / env WB2A_DEVICE_TOKEN_MAX_LEN 覆盖。
+var DeviceTokenMaxLen = 65536
+
+// SetDeviceTokenMaxLen 运行时覆盖令牌长度上限（config/env 接线入口）。n<=0 忽略，保持内置默认。
+// DeviceTokenMaxLen 是包级全局态（cleanDeviceToken 等共用），方法只为统一 up.* 接线入口。
+func (c *Client) SetDeviceTokenMaxLen(n int) {
+	if n > 0 {
+		DeviceTokenMaxLen = n
+	}
+}
 
 const (
 	deviceTokenStaleAfter    = 5 * time.Minute
@@ -180,6 +190,7 @@ type pushedDeviceToken struct {
 	token     string
 	updatedAt time.Time
 	expiresAt time.Time // 零值 = 不设硬过期
+	auto      bool      // 由内置 SDK 供给器生成（仅状态展示用，解析优先级同全局推送）
 }
 
 func (p *pushedDeviceToken) expired(now time.Time) bool {
@@ -193,6 +204,7 @@ type pushedSnapshot struct {
 	globalAt   time.Time
 	globalExp  time.Time
 	globalSet  bool
+	globalAuto bool
 	count      int
 	perUIDOnly bool // 启用了按号推送且无全局推送
 }
@@ -223,6 +235,7 @@ func (c *Client) snapshotPushed(uid string, now time.Time) pushedSnapshot {
 		s.globalAt = g.updatedAt
 		s.globalExp = g.expiresAt
 		s.globalSet = true
+		s.globalAuto = g.auto
 	}
 	s.count = len(c.dtPushByUID)
 	s.perUIDOnly = s.count > 0 && !s.globalSet
@@ -320,41 +333,48 @@ func (c *Client) LoginDeviceToken() string {
 
 // SetPushedDeviceToken 写入一条内存推送令牌（uid 空 = 全局）。ttl=0 不设硬过期。
 func (c *Client) SetPushedDeviceToken(uid, token string, ttl time.Duration) (DeviceTokenStatus, error) {
-	var zero DeviceTokenStatus
+	if err := c.putPushedDeviceToken(uid, token, ttl, false); err != nil {
+		var zero DeviceTokenStatus
+		return zero, err
+	}
+	return c.DeviceTokenStatus(), nil
+}
+
+// putPushedDeviceToken 校验并写入内存推送令牌；auto 只标记来源（内置 SDK 供给器）。
+func (c *Client) putPushedDeviceToken(uid, token string, ttl time.Duration, auto bool) error {
 	if c == nil {
-		return zero, errors.New("upstream client unavailable")
+		return errors.New("upstream client unavailable")
 	}
 	tok, err := cleanDeviceToken(token)
 	if err != nil {
-		return zero, err
+		return err
 	}
 	if uid != "" && sanitizeDeviceTokenUID(uid) == "" {
-		return zero, errors.New("invalid uid")
+		return errors.New("invalid uid")
 	}
 	if ttl < 0 || ttl > deviceTokenMaxPushTTL {
-		return zero, errors.New("ttl_seconds out of range (0..86400)")
+		return errors.New("ttl_seconds out of range (0..86400)")
 	}
 	now := time.Now()
 	var exp time.Time
 	if ttl > 0 {
 		exp = now.Add(ttl)
 	}
-	entry := &pushedDeviceToken{token: tok, updatedAt: now, expiresAt: exp}
+	entry := &pushedDeviceToken{token: tok, updatedAt: now, expiresAt: exp, auto: auto}
 	c.dtPushMu.Lock()
+	defer c.dtPushMu.Unlock()
 	if uid == "" {
 		c.dtPushGlobal = entry
-	} else {
-		if c.dtPushByUID == nil {
-			c.dtPushByUID = map[string]*pushedDeviceToken{}
-		}
-		if _, exists := c.dtPushByUID[uid]; !exists && len(c.dtPushByUID) >= deviceTokenMaxPushedUIDs {
-			c.dtPushMu.Unlock()
-			return zero, errors.New("too many pushed accounts (max 2048)")
-		}
-		c.dtPushByUID[uid] = entry
+		return nil
 	}
-	c.dtPushMu.Unlock()
-	return c.DeviceTokenStatus(), nil
+	if c.dtPushByUID == nil {
+		c.dtPushByUID = map[string]*pushedDeviceToken{}
+	}
+	if _, exists := c.dtPushByUID[uid]; !exists && len(c.dtPushByUID) >= deviceTokenMaxPushedUIDs {
+		return errors.New("too many pushed accounts (max 2048)")
+	}
+	c.dtPushByUID[uid] = entry
+	return nil
 }
 
 // ClearPushedDeviceToken 清除一条推送令牌（uid 空 = 全局）。
@@ -402,6 +422,8 @@ type DeviceTokenStatus struct {
 	UpdatedAt      string `json:"updated_at,omitempty"`
 	ExpiresAt      string `json:"expires_at,omitempty"`
 	PushedAccounts int    `json:"pushed_accounts"`
+	// Auto 内置 SDK 供给器状态（仅配置了 upstream.device_token_sdk_dir 时出现）。
+	Auto *DeviceTokenAutoStatus `json:"auto,omitempty"`
 }
 
 // maskDeviceToken 只保留前 4 个字符（短令牌直接省略）。
@@ -431,6 +453,9 @@ func (c *Client) DeviceTokenStatus() DeviceTokenStatus {
 	switch {
 	case snap.globalSet:
 		st.Mode, st.Source, st.Ready = "push_global", "push", true
+		if snap.globalAuto {
+			st.Mode, st.Source = "auto", "auto"
+		}
 		tok, at, exp = snap.global, snap.globalAt, snap.globalExp
 	case snap.count > 0:
 		st.Mode, st.Source, st.Ready = "push_per_account", "push", true
@@ -470,7 +495,7 @@ func (c *Client) DeviceTokenStatus() DeviceTokenStatus {
 		st.TokenPrefix = maskDeviceToken(tok)
 		st.TokenLen = len(tok)
 	}
-	if (st.Source == "push" || st.Source == "file") && !at.IsZero() && now.Sub(at) > deviceTokenStaleAfter {
+	if (st.Source == "push" || st.Source == "auto" || st.Source == "file") && !at.IsZero() && now.Sub(at) > deviceTokenStaleAfter {
 		st.Stale = true
 	}
 	if !at.IsZero() {
@@ -479,6 +504,7 @@ func (c *Client) DeviceTokenStatus() DeviceTokenStatus {
 	if !exp.IsZero() {
 		st.ExpiresAt = exp.UTC().Format(time.RFC3339)
 	}
+	st.Auto = c.deviceTokenAutoStatus()
 	return st
 }
 
